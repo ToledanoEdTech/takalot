@@ -75,15 +75,8 @@ export function FaultForm({ onClose }: FaultFormProps) {
 
       await setDoc(newRef, payload);
       try {
-        const sentTo = await notifyFaultCreated(newRef.id, {
-          title: title.trim(),
-          description: description.trim(),
-          location: location.trim(),
-          reporterName: reporterName.trim(),
-          category,
-          status: 'open',
-        });
-        setSuccess(`התקלה נשמרה ונשלח מייל אל ${sentTo.join(', ')}`);
+        await notifyFaultCreated(user, newRef.id);
+        setSuccess('התקלה נשמרה ונשלחה התראה.');
         window.setTimeout(() => onClose(), 2500);
       } catch (notifyError) {
         console.warn('Fault email notification failed:', notifyError);

@@ -23,15 +23,31 @@ async function loadActiveFaults() {
   return snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
 }
 
-async function loadFaultById(faultId) {
+async function loadFaultById(faultId, db = getAdminDb()) {
   for (let attempt = 0; attempt < 4; attempt++) {
-    const snap = await getAdminDb().doc(`faults/${faultId}`).get();
+    const snap = await db.doc(`faults/${faultId}`).get();
     if (snap.exists) {
       return { id: snap.id, ...snap.data() };
     }
     await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
   }
   return null;
+}
+
+const INSTANT_NOTIFICATION_COLLECTION = 'instant_fault_notifications';
+
+async function claimInstantNotification(db, faultId) {
+  const ref = db.doc(`${INSTANT_NOTIFICATION_COLLECTION}/${faultId}`);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (snap.exists) return false;
+    tx.set(ref, { claimedAt: new Date().toISOString() });
+    return true;
+  });
+}
+
+async function releaseInstantNotificationClaim(db, faultId) {
+  await db.doc(`${INSTANT_NOTIFICATION_COLLECTION}/${faultId}`).delete();
 }
 
 function getAppUrl() {
@@ -151,8 +167,22 @@ export async function runDailyFaultReminders(options = {}) {
 
 export async function runInstantFaultNotification(faultId, options = {}) {
   const dryRun = options.dryRun ?? false;
-  const settings = await getFaultNotificationSettings();
+  const db = options.db ?? getAdminDb();
+  const send = options.sendMail ?? sendMail;
+  const loadSettings = options.getSettings ?? getFaultNotificationSettings;
+  const settings = await loadSettings();
   const summary = emptySummary(dryRun);
+
+  if (!options.uid) {
+    summary.errors = 1;
+    summary.results.push({
+      recipientId: 'system',
+      recipientEmail: '',
+      error: 'Unauthorized',
+      status: 401,
+    });
+    return summary;
+  }
 
   if (!settings.enabled || !settings.instantOnCreate) {
     summary.skipped = 1;
@@ -161,36 +191,57 @@ export async function runInstantFaultNotification(faultId, options = {}) {
       recipientEmail: '',
       skipped: 'inactive',
       error: 'שליחת מייל על תקלה חדשה כבויה בהגדרות',
+      status: 500,
     });
     return summary;
   }
 
-  const fromClient = options.fault && typeof options.fault === 'object' ? options.fault : null;
-  const fromDb = fromClient?.title ? null : await loadFaultById(faultId);
-  const fault = {
-    ...(fromDb || {}),
-    ...(fromClient || {}),
-    id: faultId,
-    category: fromClient?.category || fromDb?.category || 'general',
-  };
-
-  if (!fromDb && !fromClient) {
+  const fault = await loadFaultById(faultId, db);
+  if (!fault) {
     summary.errors = 1;
     summary.results.push({
       recipientId: 'system',
       recipientEmail: '',
       error: 'Fault not found',
+      status: 404,
     });
     return summary;
   }
 
-  const item = mapFaultToInstantItem(fault);
+  if (fault.createdBy !== options.uid) {
+    summary.errors = 1;
+    summary.results.push({
+      recipientId: 'system',
+      recipientEmail: '',
+      error: 'Forbidden',
+      status: 403,
+    });
+    return summary;
+  }
+
+  const claimed = dryRun ? true : await claimInstantNotification(db, faultId);
+  if (!claimed) {
+    summary.skipped = 1;
+    summary.results.push({
+      recipientId: 'system',
+      recipientEmail: '',
+      skipped: 'already_sent',
+      status: 200,
+    });
+    return summary;
+  }
+
+  const item = mapFaultToInstantItem({
+    ...fault,
+    category: fault.category === 'computer' ? 'computer' : 'general',
+  });
   const recipients = buildReminderRecipients(settings.recipients).filter((recipient) => {
     const categories = Array.isArray(recipient.categories) ? recipient.categories : [];
     return categories.includes(item.category);
   });
 
   if (recipients.length === 0) {
+    if (!dryRun) await releaseInstantNotificationClaim(db, faultId);
     summary.errors = 1;
     summary.results.push({
       recipientId: 'system',
@@ -199,6 +250,7 @@ export async function runInstantFaultNotification(faultId, options = {}) {
         item.category === 'computer'
           ? 'אין נמען מוגדר לתקלות מחשבים'
           : 'אין נמען מוגדר לתקלות כלליות',
+      status: 500,
     });
     return summary;
   }
@@ -214,14 +266,14 @@ export async function runInstantFaultNotification(faultId, options = {}) {
       summary.sent += 1;
       summary.results.push({
         recipientId: recipient.id,
-        recipientEmail: recipient.email,
+        recipientEmail: '',
         sent: true,
         itemCount: 1,
       });
       continue;
     }
 
-    const result = await sendMail({
+    const result = await send({
       to: recipient.email,
       subject: personalized.subject,
       html: personalized.html,
@@ -232,7 +284,7 @@ export async function runInstantFaultNotification(faultId, options = {}) {
       summary.sent += 1;
       summary.results.push({
         recipientId: recipient.id,
-        recipientEmail: recipient.email,
+        recipientEmail: '',
         sent: true,
         itemCount: 1,
       });
@@ -240,11 +292,15 @@ export async function runInstantFaultNotification(faultId, options = {}) {
       summary.errors += 1;
       summary.results.push({
         recipientId: recipient.id,
-        recipientEmail: recipient.email,
+        recipientEmail: '',
         error: result.error,
         itemCount: 1,
       });
     }
+  }
+
+  if (!dryRun && summary.sent === 0) {
+    await releaseInstantNotificationClaim(db, faultId);
   }
 
   return summary;

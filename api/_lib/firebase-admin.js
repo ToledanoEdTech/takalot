@@ -129,6 +129,28 @@ export function isAdminEmail(email) {
   return Boolean(email && ADMIN_EMAILS.has(String(email).toLowerCase()));
 }
 
+export async function verifyUserRequest(req) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith('Bearer ')) {
+    return { ok: false, status: 401, error: 'Missing authorization token' };
+  }
+
+  try {
+    const token = authHeader.slice('Bearer '.length);
+    const decoded = await getAdminAuth().verifyIdToken(token);
+    if (!decoded?.uid) {
+      return { ok: false, status: 401, error: 'Invalid authorization token' };
+    }
+    return { ok: true, email: decoded.email ?? null, uid: decoded.uid };
+  } catch (error) {
+    return {
+      ok: false,
+      status: isAdminConfigError(error) ? 500 : 401,
+      error: isAdminConfigError(error) ? 'Authentication is not configured' : 'Invalid authorization token',
+    };
+  }
+}
+
 export async function verifyAdminRequest(req) {
   const secret = process.env.CRON_SECRET;
   const authHeader = req.headers.authorization;

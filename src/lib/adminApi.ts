@@ -60,52 +60,20 @@ export async function sendTestEmail(user: User, to: string): Promise<void> {
   await parseJson(res);
 }
 
-export async function notifyFaultCreated(
-  faultId: string,
-  fault?: {
-    title: string;
-    description: string;
-    location: string;
-    reporterName: string;
-    category: 'general' | 'computer';
-    status: 'open';
-  }
-): Promise<string[]> {
+export async function notifyFaultCreated(user: User, faultId: string): Promise<void> {
   const res = await fetch('/api/notifications/fault-created', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      faultId,
-      fault: fault
-        ? {
-            id: faultId,
-            ...fault,
-            createdAt: new Date().toISOString(),
-          }
-        : undefined,
-    }),
+    headers: await authHeaders(user),
+    body: JSON.stringify({ faultId }),
   });
   const contentType = res.headers.get('content-type') ?? '';
   if (!contentType.includes('application/json')) {
     throw new Error('שרת המייל לא זמין');
   }
-  const data = (await res.json()) as {
-    error?: string;
-    summary?: { errors?: number; sent?: number; results?: { recipientEmail?: string; error?: string; sent?: boolean }[] };
-  };
+  const data = (await res.json()) as { error?: string; ok?: boolean };
   if (!res.ok) {
     throw new Error(data.error || 'שליחת המייל נכשלה');
   }
-  const sentTo = (data.summary?.results ?? [])
-    .filter((entry) => entry.sent && entry.recipientEmail)
-    .map((entry) => entry.recipientEmail) as string[];
-  if ((data.summary?.sent ?? 0) === 0 || sentTo.length === 0) {
-    throw new Error(
-      data.summary?.results?.find((entry) => entry.error)?.error ||
-        'התקלה נשמרה, אבל לא נמצא נמען מתאים לשליחת המייל.'
-    );
-  }
-  return sentTo;
 }
 
 export function createRecipientId(): string {

@@ -71,6 +71,26 @@ export function isAdminEmail(email: string | undefined | null): boolean {
   return Boolean(email && ADMIN_EMAILS.has(email.toLowerCase()));
 }
 
+export async function verifyUserRequest(
+  req: VercelRequest
+): Promise<{ ok: true; email: string | null; uid: string } | { ok: false; status: number; error: string }> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith('Bearer ')) {
+    return { ok: false, status: 401, error: 'Missing authorization token' };
+  }
+
+  try {
+    const token = authHeader.slice('Bearer '.length);
+    const decoded = await getAdminAuth().verifyIdToken(token);
+    if (!decoded?.uid) {
+      return { ok: false, status: 401, error: 'Invalid authorization token' };
+    }
+    return { ok: true, email: decoded.email ?? null, uid: decoded.uid };
+  } catch {
+    return { ok: false, status: 401, error: 'Invalid authorization token' };
+  }
+}
+
 export async function verifyAdminRequest(
   req: VercelRequest
 ): Promise<{ ok: true; email: string; uid: string } | { ok: false; status: number; error: string }> {

@@ -25,15 +25,40 @@ async function loadActiveFaults(): Promise<FaultRecord[]> {
   return snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() } as FaultRecord));
 }
 
-async function loadFaultById(faultId: string): Promise<FaultRecord | null> {
+async function loadFaultById(
+  faultId: string,
+  db: ReturnType<typeof getAdminDb> = getAdminDb()
+): Promise<(FaultRecord & { createdBy?: string }) | null> {
   for (let attempt = 0; attempt < 4; attempt++) {
-    const snap = await getAdminDb().doc(`faults/${faultId}`).get();
+    const snap = await db.doc(`faults/${faultId}`).get();
     if (snap.exists) {
-      return { id: snap.id, ...snap.data() } as FaultRecord;
+      return { id: snap.id, ...snap.data() } as FaultRecord & { createdBy?: string };
     }
     await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
   }
   return null;
+}
+
+const INSTANT_NOTIFICATION_COLLECTION = 'instant_fault_notifications';
+
+async function claimInstantNotification(
+  db: ReturnType<typeof getAdminDb>,
+  faultId: string
+): Promise<boolean> {
+  const ref = db.doc(`${INSTANT_NOTIFICATION_COLLECTION}/${faultId}`);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (snap.exists) return false;
+    tx.set(ref, { claimedAt: new Date().toISOString() });
+    return true;
+  });
+}
+
+async function releaseInstantNotificationClaim(
+  db: ReturnType<typeof getAdminDb>,
+  faultId: string
+): Promise<void> {
+  await db.doc(`${INSTANT_NOTIFICATION_COLLECTION}/${faultId}`).delete();
 }
 
 function getAppUrl(): string {
@@ -169,19 +194,44 @@ export async function runDailyFaultReminders(options: {
 
 export async function runInstantFaultNotification(
   faultId: string,
-  options: { dryRun?: boolean; force?: boolean; fault?: FaultRecord } = {}
+  options: {
+    dryRun?: boolean;
+    uid?: string;
+    db?: ReturnType<typeof getAdminDb>;
+    sendMail?: typeof sendMail;
+    getSettings?: typeof getFaultNotificationSettings;
+  } = {}
 ): Promise<RunSummary> {
   const dryRun = options.dryRun ?? false;
-  const force = options.force ?? false;
-  const settings = await getFaultNotificationSettings();
+  const db = options.db ?? getAdminDb();
+  const send = options.sendMail ?? sendMail;
+  const loadSettings = options.getSettings ?? getFaultNotificationSettings;
+  const settings = await loadSettings();
+  const summary = emptySummary(dryRun);
 
-  if (!settings.enabled || !settings.instantOnCreate) {
-    if (!dryRun && !force) return emptySummary(dryRun);
+  if (!options.uid) {
+    summary.errors = 1;
+    summary.results.push({
+      recipientId: 'system',
+      recipientEmail: '',
+      error: 'Unauthorized',
+    });
+    return summary;
   }
 
-  const fault = options.fault ?? (await loadFaultById(faultId));
+  if (!settings.enabled || !settings.instantOnCreate) {
+    summary.skipped = 1;
+    summary.results.push({
+      recipientId: 'system',
+      recipientEmail: '',
+      skipped: 'inactive',
+      error: 'שליחת מייל על תקלה חדשה כבויה בהגדרות',
+    });
+    return summary;
+  }
+
+  const fault = await loadFaultById(faultId, db);
   if (!fault) {
-    const summary = emptySummary(dryRun);
     summary.errors = 1;
     summary.results.push({
       recipientId: 'system',
@@ -191,28 +241,100 @@ export async function runInstantFaultNotification(
     return summary;
   }
 
-  const item = mapFaultToInstantItem(fault);
+  if (fault.createdBy !== options.uid) {
+    summary.errors = 1;
+    summary.results.push({
+      recipientId: 'system',
+      recipientEmail: '',
+      error: 'Forbidden',
+    });
+    return summary;
+  }
+
+  const claimed = dryRun ? true : await claimInstantNotification(db, faultId);
+  if (!claimed) {
+    summary.skipped = 1;
+    summary.results.push({
+      recipientId: 'system',
+      recipientEmail: '',
+      skipped: 'already_sent',
+    });
+    return summary;
+  }
+
+  const item = mapFaultToInstantItem({
+    ...fault,
+    category: fault.category === 'computer' ? 'computer' : 'general',
+  });
   if (!item) {
+    if (!dryRun) await releaseInstantNotificationClaim(db, faultId);
     return emptySummary(dryRun);
   }
 
-  const today = getIsraelYmd();
-  const recipients = buildReminderRecipients(settings.recipients);
-  const plans = buildReminderPlans([item], recipients);
+  const recipients = buildReminderRecipients(settings.recipients).filter((recipient) =>
+    recipient.categories.includes(item.category)
+  );
 
-  const { summary, dedupMap } = await executePlans(settings, plans, {
-    dryRun,
-    force,
-    today,
-    globalEnabled: settings.enabled && settings.instantOnCreate,
-  });
+  if (recipients.length === 0) {
+    if (!dryRun) await releaseInstantNotificationClaim(db, faultId);
+    summary.errors = 1;
+    summary.results.push({
+      recipientId: 'system',
+      recipientEmail: '',
+      error:
+        item.category === 'computer'
+          ? 'אין נמען מוגדר לתקלות מחשבים'
+          : 'אין נמען מוגדר לתקלות כלליות',
+    });
+    return summary;
+  }
 
-  if (!dryRun && summary.sent > 0) {
-    await saveFaultNotificationSettingsAfterRun(
-      settings,
-      settings.lastRunSummary,
-      dedupMap
-    );
+  for (const recipient of recipients) {
+    const personalized = renderFaultNotificationEmail({
+      recipientName: recipient.name,
+      items: [item],
+      appUrl: getAppUrl(),
+    });
+
+    if (dryRun) {
+      summary.sent += 1;
+      summary.results.push({
+        recipientId: recipient.id,
+        recipientEmail: '',
+        sent: true,
+        itemCount: 1,
+      });
+      continue;
+    }
+
+    const result = await send({
+      to: recipient.email,
+      subject: personalized.subject,
+      html: personalized.html,
+      text: personalized.text,
+    });
+
+    if (result.ok) {
+      summary.sent += 1;
+      summary.results.push({
+        recipientId: recipient.id,
+        recipientEmail: '',
+        sent: true,
+        itemCount: 1,
+      });
+    } else {
+      summary.errors += 1;
+      summary.results.push({
+        recipientId: recipient.id,
+        recipientEmail: '',
+        error: result.error,
+        itemCount: 1,
+      });
+    }
+  }
+
+  if (!dryRun && summary.sent === 0) {
+    await releaseInstantNotificationClaim(db, faultId);
   }
 
   return summary;
